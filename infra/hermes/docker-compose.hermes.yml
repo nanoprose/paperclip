@@ -1,0 +1,91 @@
+# Production docker-compose for Paperclip + Hermes on GCP Compute Engine.
+#
+# Usage:
+#   cp .env.hermes.example .env.hermes   # fill in real values
+#   # Without TLS (private / Tailscale):
+#   docker compose -f docker-compose.hermes.yml up -d
+#   # With automatic HTTPS via Caddy (requires PAPERCLIP_DOMAIN set):
+#   docker compose -f docker-compose.hermes.yml --profile tls up -d
+#
+# The paperclip data disk is bind-mounted at /opt/paperclip (set up by
+# terraform/startup-script.sh.tftpl at boot). Postgres data lives in a
+# subdirectory of that same mount so it survives VM recreation.
+
+name: paperclip-hermes
+
+services:
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: paperclip
+      POSTGRES_PASSWORD: paperclip
+      POSTGRES_DB: paperclip
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperclip -d paperclip"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      # Bind-mount inside the persistent data disk so Postgres data survives
+      # VM recreation (the disk re-attaches on the new VM).
+      - /opt/paperclip/pgdata:/var/lib/postgresql/data
+    # Postgres does not need to be reachable from outside the VM.
+    # Remove the ports mapping if you don't need local psql access.
+    # ports:
+    #   - "127.0.0.1:5432:5432"
+
+  paperclip:
+    image: ${PAPERCLIP_IMAGE}
+    restart: unless-stopped
+    env_file:
+      - .env.hermes
+    environment:
+      # Override selected values that are always fixed in this compose setup.
+      HOST: "0.0.0.0"
+      PORT: "3100"
+      SERVE_UI: "true"
+      DATABASE_URL: "postgres://paperclip:paperclip@db:5432/paperclip"
+      PAPERCLIP_MIGRATION_AUTO_APPLY: "true"
+    ports:
+      # Only expose to localhost; Caddy (or Tailscale) handles external access.
+      - "127.0.0.1:3100:3100"
+    volumes:
+      # Persistent disk mount — holds app data, agent workspaces, uploads,
+      # logs, DB backups, and the secrets master key.
+      - /opt/paperclip:/paperclip
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3100/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # Caddy: automatic HTTPS with Let's Encrypt.
+  # Only started when: docker compose --profile tls up -d
+  # Requires PAPERCLIP_DOMAIN to be set in .env.hermes.
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    env_file:
+      - .env.hermes
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      paperclip:
+        condition: service_healthy
+
+volumes:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,26 @@
+# Caddyfile — automatic HTTPS with Let's Encrypt
+# Used by the "caddy" service in docker-compose.hermes.yml (compose profile: tls).
+# Caddy v2 handles: TLS certificate provisioning, HTTP→HTTPS redirect,
+# WebSocket upgrades, and keep-alive (all automatic, no extra config needed).
+#
+# PAPERCLIP_DOMAIN is injected from the .env.hermes file via the compose
+# env_file directive and Caddy's native env-var interpolation.
+
+{$PAPERCLIP_DOMAIN} {
+    reverse_proxy paperclip:3100 {
+        # Forward real client IP through the proxy.
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        # Paperclip raises keepAliveTimeout to 185s (server/src/index.ts:671).
+        # Set Caddy's upstream timeouts above that to avoid 502s on long-running
+        # agent WebSocket connections and SSE streams.
+        transport http {
+            read_timeout  300s
+            write_timeout 300s
+        }
+    }
+
+    # Compress responses.
+    encode zstd gzip
+}

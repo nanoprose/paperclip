@@ -40,6 +40,10 @@ tmp/
 feedback-export-*
 diagnostics/
 
+# Infra secrets — never commit real values
+infra/hermes/.env.hermes
+infra/hermes/terraform/terraform.tfvars
+
 # Editor / tool temp files
 *.tmp
 .vscode/

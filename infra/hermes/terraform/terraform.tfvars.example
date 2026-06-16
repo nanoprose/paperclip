@@ -1,0 +1,40 @@
+# Copy to terraform.tfvars and fill in real values.
+# NEVER commit terraform.tfvars to source control (it contains secrets).
+
+project_id         = "my-gcp-project"
+region             = "us-central1"
+zone               = "us-central1-a"
+machine_type       = "e2-small"
+boot_disk_size_gb  = 20
+data_disk_size_gb  = 30
+ssh_source_cidr    = "203.0.113.1/32"   # Replace with your IP
+
+# Public domain (leave empty for private/Tailscale deployment)
+paperclip_domain   = "paperclip.example.com"
+enable_tls         = true
+
+# Secrets (generate real values — do NOT use these placeholders)
+# openssl rand -hex 32
+better_auth_secret = "REPLACE_ME_openssl_rand_hex_32"
+# openssl rand -base64 32
+secrets_master_key = "REPLACE_ME_openssl_rand_base64_32"
+anthropic_api_key  = "sk-ant-..."
+# openai_api_key  = "sk-..."   # optional
+
+# Hermes CLI install command.
+# The command below installs Nous Research Hermes non-interactively at a fixed path so
+# the launcher's hardcoded venv path survives the /paperclip bind-mount at runtime.
+# Leave empty to build without Hermes (all other adapter types still work).
+hermes_install_cmd = "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | HERMES_INSTALL_DIR=/usr/local/lib/hermes-agent HERMES_HOME=/opt/hermes-seed bash -s -- --non-interactive --skip-setup --skip-browser"
+
+# Hermes credential files (zero-touch Secret Manager approach).
+# Leave both empty on the first deploy. After deploy, SSH into the VM and run:
+#   docker compose -f /opt/paperclip-infra/docker-compose.hermes.yml exec paperclip hermes setup
+# This writes /opt/paperclip/hermes/.env (and optionally config.yaml).
+# Copy those file contents into the vars below, then re-run terraform apply.
+# From that point on, every VM boot/recreate restores credentials automatically.
+# hermes_env         = ""   # contents of ~/.hermes/.env after 'hermes setup'
+# hermes_config_yaml = ""   # contents of ~/.hermes/config.yaml (if present)
+
+image_name = "paperclip-hermes"
+image_tag  = "latest"

@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# startup-script.sh.tftpl — runs on first boot via GCP VM metadata.
+# Terraform interpolates ${...} variables; bash variables use $${...}.
+# To re-run manually:
+#   sudo google_metadata_script_runner startup
+set -euo pipefail
+
+LOG=/var/log/paperclip-startup.log
+exec > >(tee -a "$$LOG") 2>&1
+echo "=== Paperclip startup: $$(date -u) ==="
+
+# ── 1. Install Docker CE + Compose plugin ─────────────────────────────────────
+if ! command -v docker &>/dev/null; then
+  echo "Installing Docker CE..."
+  apt-get update -qq
+  apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+    | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+  chmod a+r /etc/apt/keyrings/docker.gpg
+  echo \
+    "deb [arch=$$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+    https://download.docker.com/linux/ubuntu $$(lsb_release -cs) stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  systemctl enable --now docker
+  echo "Docker installed: $$(docker --version)"
+else
+  echo "Docker already installed: $$(docker --version)"
+fi
+
+# ── 2. Mount persistent data disk (idempotent) ────────────────────────────────
+DATA_DEVICE=/dev/disk/by-id/google-paperclip-data
+DATA_MOUNT=/opt/paperclip
+
+mkdir -p "$$DATA_MOUNT"
+
+if ! mountpoint -q "$$DATA_MOUNT"; then
+  if ! blkid "$$DATA_DEVICE" &>/dev/null; then
+    echo "Formatting persistent data disk..."
+    mkfs.ext4 -F -L paperclip-data "$$DATA_DEVICE"
+  fi
+  echo "Mounting $$DATA_DEVICE at $$DATA_MOUNT..."
+  mount -o defaults "$$DATA_DEVICE" "$$DATA_MOUNT"
+  # Persist across reboots.
+  DISK_UUID=$$(blkid -s UUID -o value "$$DATA_DEVICE")
+  if ! grep -q "$$DISK_UUID" /etc/fstab; then
+    echo "UUID=$$DISK_UUID  $$DATA_MOUNT  ext4  defaults,nofail  0  2" >> /etc/fstab
+  fi
+else
+  echo "$$DATA_MOUNT already mounted."
+fi
+
+# Sub-directories used by the stack.
+mkdir -p \
+  "$$DATA_MOUNT/pgdata" \
+  "$$DATA_MOUNT/backups" \
+  "$$DATA_MOUNT/instances/default" \
+  "$$DATA_MOUNT/hermes"
+
+# ── 3. Place compose files ───────────────────────────────────────────────────
+INFRA_DIR=/opt/paperclip-infra
+mkdir -p "$$INFRA_DIR"
+
+# docker-compose.hermes.yml (base64-encoded by Terraform templatefile to avoid
+# heredoc-escaping issues with arbitrary YAML content).
+echo "${compose_file_b64}" | base64 -d > "$$INFRA_DIR/docker-compose.hermes.yml"
+echo "docker-compose.hermes.yml written ($$(wc -l < "$$INFRA_DIR/docker-compose.hermes.yml") lines)"
+
+# Caddyfile
+echo "${caddyfile_b64}" | base64 -d > "$$INFRA_DIR/Caddyfile"
+echo "Caddyfile written"
+
+# ── 4. Pull secrets and write .env.hermes ────────────────────────────────────
+echo "Fetching secrets from Secret Manager..."
+PROJECT=${project_id}
+
+fetch_secret() {
+  local name="$$1"
+  gcloud secrets versions access latest --secret="$$name" --project="$$PROJECT" 2>/dev/null || true
+}
+
+BETTER_AUTH_SECRET_VAL=$$(fetch_secret "${better_auth_secret_name}")
+SECRETS_MASTER_KEY_VAL=$$(fetch_secret "${secrets_master_key_name}")
+ANTHROPIC_API_KEY_VAL=""
+%{ if anthropic_api_key_secret_name != "" ~}
+ANTHROPIC_API_KEY_VAL=$$(fetch_secret "${anthropic_api_key_secret_name}")
+%{ endif ~}
+OPENAI_API_KEY_VAL=""
+%{ if openai_api_key_secret_name != "" ~}
+OPENAI_API_KEY_VAL=$$(fetch_secret "${openai_api_key_secret_name}")
+%{ endif ~}
+
+# ── 4b. Write Hermes credential files into HERMES_HOME ───────────────────────
+# HERMES_HOME inside the container is /paperclip/hermes; on the host that maps
+# to $$DATA_MOUNT/hermes. Writing here (idempotent) means every boot/recreate
+# restores credentials from Secret Manager without manual 'hermes setup'.
+# Files are chmod 600 so only the container's node user (uid 1000) can read them.
+%{ if hermes_env_secret_name != "" ~}
+echo "Writing HERMES_HOME/.env from Secret Manager..."
+fetch_secret "${hermes_env_secret_name}" > "$$DATA_MOUNT/hermes/.env"
+chmod 600 "$$DATA_MOUNT/hermes/.env"
+chown 1000:1000 "$$DATA_MOUNT/hermes/.env"
+echo "  hermes/.env written."
+%{ else ~}
+echo "hermes_env secret not set — skipping HERMES_HOME/.env (run 'docker compose exec paperclip hermes setup' once to generate it, then populate terraform.tfvars hermes_env)."
+%{ endif ~}
+%{ if hermes_config_yaml_secret_name != "" ~}
+echo "Writing HERMES_HOME/config.yaml from Secret Manager..."
+fetch_secret "${hermes_config_yaml_secret_name}" > "$$DATA_MOUNT/hermes/config.yaml"
+chmod 600 "$$DATA_MOUNT/hermes/config.yaml"
+chown 1000:1000 "$$DATA_MOUNT/hermes/config.yaml"
+echo "  hermes/config.yaml written."
+%{ endif ~}
+
+DOMAIN="${paperclip_domain}"
+PUBLIC_URL="${public_url}"
+DEPLOYMENT_EXPOSURE="$${DOMAIN:+public}"
+DEPLOYMENT_EXPOSURE="$${DEPLOYMENT_EXPOSURE:-private}"
+
+cat > "$$INFRA_DIR/.env.hermes" << ENV_EOF
+# Auto-generated by startup-script.sh — do not edit by hand.
+# Re-generated on every startup from Secret Manager.
+PAPERCLIP_IMAGE=${image_full}
+PAPERCLIP_DOMAIN=$$DOMAIN
+
+HOST=0.0.0.0
+PORT=3100
+SERVE_UI=true
+PAPERCLIP_HOME=/paperclip
+PAPERCLIP_DEPLOYMENT_MODE=authenticated
+PAPERCLIP_DEPLOYMENT_EXPOSURE=$$DEPLOYMENT_EXPOSURE
+PAPERCLIP_PUBLIC_URL=$$PUBLIC_URL
+PAPERCLIP_ALLOWED_HOSTNAMES=$$DOMAIN
+
+DATABASE_URL=postgres://paperclip:paperclip@db:5432/paperclip
+PAPERCLIP_MIGRATION_AUTO_APPLY=true
+
+BETTER_AUTH_SECRET=$$BETTER_AUTH_SECRET_VAL
+PAPERCLIP_SECRETS_MASTER_KEY=$$SECRETS_MASTER_KEY_VAL
+PAPERCLIP_AUTH_DISABLE_SIGN_UP=false
+
+HEARTBEAT_SCHEDULER_ENABLED=true
+
+ANTHROPIC_API_KEY=$$ANTHROPIC_API_KEY_VAL
+OPENAI_API_KEY=$$OPENAI_API_KEY_VAL
+
+PAPERCLIP_DB_BACKUP_ENABLED=true
+PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES=60
+PAPERCLIP_DB_BACKUP_RETENTION_DAYS=7
+PAPERCLIP_DB_BACKUP_DIR=/paperclip/backups
+
+HERMES_HOME=/paperclip/hermes
+ENV_EOF
+
+chmod 600 "$$INFRA_DIR/.env.hermes"
+echo ".env.hermes written."
+
+# ── 5. Authenticate Docker to Artifact Registry ───────────────────────────────
+echo "Configuring Docker for Artifact Registry..."
+gcloud auth configure-docker "${region}-docker.pkg.dev" --quiet
+
+# ── 6. Pull image and start the stack ────────────────────────────────────────
+echo "Pulling image: ${image_full}"
+docker pull "${image_full}" || {
+  echo "WARNING: image pull failed — image may not exist yet (run build-and-push.sh first)."
+}
+
+COMPOSE="docker compose -f $$INFRA_DIR/docker-compose.hermes.yml ${compose_profile}"
+
+echo "Starting Paperclip stack..."
+$$COMPOSE up -d --remove-orphans
+
+echo ""
+echo "=== Paperclip startup complete: $$(date -u) ==="
+echo "Stack status:"
+$$COMPOSE ps
+echo ""
+echo "Paperclip URL: ${public_url}"
+echo "Logs: journalctl -u google-startup-scripts.service | tail -50"
+echo "      or: docker compose -f $$INFRA_DIR/docker-compose.hermes.yml logs -f"
