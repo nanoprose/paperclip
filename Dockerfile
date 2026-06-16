@@ -56,6 +56,21 @@ RUN test -f server/dist/index.js || (echo "ERROR: server build output missing" &
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
+# Optional: bake the Hermes CLI into the image so the built-in hermes_local adapter works.
+# Pass at build time: --build-arg HERMES_INSTALL_CMD='...'
+#
+# Recommended command for Nous Research Hermes (non-interactive, fixed install dir):
+#   curl -fsSL https://hermes-agent.nousresearch.com/install.sh | \
+#     HERMES_INSTALL_DIR=/usr/local/lib/hermes-agent HERMES_HOME=/opt/hermes-seed \
+#     bash -s -- --non-interactive --skip-setup --skip-browser
+#
+# Why the fixed HERMES_INSTALL_DIR: the Hermes launcher is generated with a hardcoded
+# absolute venv path (HERMES_BIN="$INSTALL_DIR/venv/bin/hermes"). It must NOT live under
+# /paperclip because that path is shadowed by the persistent bind-mount at runtime.
+# At runtime HERMES_HOME=/paperclip/hermes (persistent volume) holds credentials/skills/sessions.
+#
+# Leave empty (default) to skip; the image still works for all other adapter types.
+ARG HERMES_INSTALL_CMD=""
 WORKDIR /app
 COPY --chown=node:node --from=build /app /app
 RUN npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest \
@@ -64,6 +79,19 @@ RUN npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/cod
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
+# Hermes CLI install (only runs when HERMES_INSTALL_CMD is non-empty).
+# The Hermes installer brings its own Python 3.11 venv + uv + Node; the only extra deps
+# we need are xz-utils and unzip (archive extractors used by the installer).
+RUN if [ -n "${HERMES_INSTALL_CMD}" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends xz-utils unzip \
+      && rm -rf /var/lib/apt/lists/* \
+      && mkdir -p /usr/local/lib/hermes-agent \
+      && sh -c "${HERMES_INSTALL_CMD}" \
+      && ln -sf /usr/local/lib/hermes-agent/venv/bin/hermes /usr/local/bin/hermes \
+      && chown -R node:node /usr/local/lib/hermes-agent \
+      && (command -v hermes || { echo "ERROR: 'hermes' not on PATH after HERMES_INSTALL_CMD ran. Ensure HERMES_INSTALL_DIR=/usr/local/lib/hermes-agent is set in the command."; exit 1; }); \
+    fi
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
@@ -81,7 +109,8 @@ ENV NODE_ENV=production \
   PAPERCLIP_DEPLOYMENT_MODE=authenticated \
   PAPERCLIP_DEPLOYMENT_EXPOSURE=private \
   OPENCODE_ALLOW_ALL_MODELS=true \
-  GEMINI_SANDBOX=false
+  GEMINI_SANDBOX=false \
+  HERMES_HOME=/paperclip/hermes
 
 EXPOSE 3100
 
